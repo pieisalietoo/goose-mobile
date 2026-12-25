@@ -2,10 +2,10 @@ name: Mobile Web Build & Deploy
 
 on:
   push:
-    branches: ["main"]
+    branches: ["image-upload"]
     paths: ["mobile-web/**", ".github/workflows/mobile-web-deploy.yml"]
   pull_request:
-    branches: ["main"]
+    branches: ["image-upload"]
     paths: ["mobile-web/**", ".github/workflows/mobile-web-deploy.yml"]
   workflow_dispatch:
 
@@ -42,6 +42,12 @@ jobs:
           CC: clang
         run: ./build-web.sh
 
+      - name: Upload wasm bindings (for local development)
+        uses: actions/upload-artifact@v4
+        with:
+          name: mobile-web-wasm
+          path: mobile-web/webapp/src/wasm
+
       - name: Install web deps
         working-directory: mobile-web/webapp
         run: pnpm install --frozen-lockfile=false
@@ -63,7 +69,7 @@ jobs:
   deploy:
     name: Publish to roam-web (GitHub Pages)
     needs: build
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/image-upload'
     runs-on: ubuntu-latest
     permissions:
       contents: write
