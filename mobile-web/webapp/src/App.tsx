@@ -351,15 +351,28 @@ export function App({ roam }: { roam: RoamClient }) {
   // Autoscroll only when the user is already near the bottom, so reading
   // back through history isn't yanked away by streaming updates.
   const atBottom = useRef(true);
-  useEffect(() => {
-    const el = logRef.current;
+  const attachLog = useCallback((el: HTMLDivElement | null) => {
+    logRef.current = el;
     if (!el) return;
+    atBottom.current = true;
+    let height = el.clientHeight;
     const onScroll = () => {
+      if (el.clientHeight !== height) return; // resizing, not the user scrolling
       atBottom.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
     };
     el.addEventListener("scroll", onScroll, { passive: true });
-    return () => el.removeEventListener("scroll", onScroll);
-  }, [connected]);
+    // The keyboard and a growing prompt take space from the log: keep its end in view.
+    const resized = new ResizeObserver(() => {
+      height = el.clientHeight;
+      if (atBottom.current) el.scrollTo({ top: el.scrollHeight });
+    });
+    resized.observe(el);
+    return () => {
+      el.removeEventListener("scroll", onScroll);
+      resized.disconnect();
+      logRef.current = null;
+    };
+  }, []);
   useEffect(() => {
     if (atBottom.current) logRef.current?.scrollTo({ top: logRef.current.scrollHeight });
   }, [items]);
@@ -1039,7 +1052,7 @@ export function App({ roam }: { roam: RoamClient }) {
           : "text-text-secondary";
 
   return (
-    <div className="h-[100dvh] flex flex-col bg-background-primary text-text-primary pb-[env(safe-area-inset-bottom)]">
+    <div id="app" className="fixed inset-x-0 top-[var(--app-top,0px)] h-[var(--app-height,100dvh)] flex flex-col bg-background-primary text-text-primary pb-[env(safe-area-inset-bottom)]">
       <div className="flex items-center justify-between gap-2 px-3 md:px-4 py-2.5 bg-background-secondary shrink-0">
         <div className="flex items-center gap-2 shrink-0">
           {connected && (
@@ -1296,7 +1309,7 @@ export function App({ roam }: { roam: RoamClient }) {
                 </div>
               </div>
             )}
-            <div ref={logRef} id="log" className="flex-1 overflow-y-auto px-3 md:px-6 py-4 md:py-5">
+            <div ref={attachLog} id="log" className="flex-1 overflow-y-auto px-3 md:px-6 py-4 md:py-5">
               <div className="max-w-3xl mx-auto w-full flex flex-col gap-4 pb-2">
               {items.length > logWindow && (
                 <button
@@ -1524,8 +1537,9 @@ export function App({ roam }: { roam: RoamClient }) {
                 ref={inputRef}
                 id="prompt-input"
                 rows={1}
+                enterKeyHint={window.matchMedia("(pointer: coarse)").matches ? "enter" : "send"}
                 disabled={(busy && !activeRun) || (externalActive && !externalOverride)}
-                className="flex-1 outline-none border-none focus:ring-0 bg-transparent px-1.5 min-w-0 pt-2.5 pb-2 text-sm resize-none max-h-52 text-text-primary placeholder:text-text-secondary"
+                className="flex-1 outline-none border-none focus:ring-0 bg-transparent px-1.5 min-w-0 pt-2.5 pb-2 text-sm resize-none [field-sizing:content] max-h-[min(13rem,calc(var(--app-height,100dvh)*0.4))] text-text-primary placeholder:text-text-secondary"
                 placeholder={
                   externalActive && !externalOverride
                     ? "Running in another goose — watching…"
@@ -1534,7 +1548,11 @@ export function App({ roam }: { roam: RoamClient }) {
                       : "Message goose…"
                 }
                 onKeyDown={(e) => {
-                  if (e.key === "Enter" && !e.shiftKey) {
+                  if (e.key !== "Enter" || e.nativeEvent.isComposing) return;
+                  // On-screen keyboards have no shift+enter: there enter is a new
+                  // line and the button sends. Ctrl/cmd+enter sends everywhere.
+                  const touch = window.matchMedia("(pointer: coarse)").matches;
+                  if (e.ctrlKey || e.metaKey || (!touch && !e.shiftKey)) {
                     e.preventDefault();
                     void send();
                   }

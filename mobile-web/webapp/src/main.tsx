@@ -20,6 +20,7 @@ import { createRoot } from "react-dom/client";
 import { IntlProvider } from "react-intl";
 import initWasm, { RoamClient } from "./wasm/goose_roaming_web.js";
 import { App } from "./App";
+import { followVisibleArea } from "./visible-area";
 
 const SECRET_STORAGE_KEY = "goose-roam-secret-hex";
 
@@ -36,6 +37,8 @@ async function boot() {
       applyThemeTokens(t);
       document.documentElement.classList.toggle("dark", t === "dark");
     });
+
+  followVisibleArea();
 
   await initWasm();
   // Stable per-browser roam identity so the host only accepts this tab once.
