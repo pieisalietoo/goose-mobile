@@ -14,11 +14,12 @@ import {
   type RequestPermissionRequest,
   type RequestPermissionResponse,
   type PlanEntry,
+  type ContentBlock,
 } from "@agentclientprotocol/sdk";
 import { GooseClient } from "@aaif/goose-sdk";
 import jsQR from "jsqr";
 import { Button } from "@desktop/components/ui/button";
-import { ChevronDown, ChevronLeft, ChevronRight, Menu, SlidersHorizontal, Square } from "lucide-react";
+import { ChevronDown, ChevronLeft, ChevronRight, ImagePlus, Menu, SlidersHorizontal, Square, X } from "lucide-react";
 import { SessionMatrix } from "./SessionMatrix";
 import MarkdownContent from "@desktop/components/MarkdownContent";
 import { Goose } from "@desktop/components/icons/Goose";
@@ -39,12 +40,22 @@ import {
 } from "./hosts";
 import { groupSessions, type TaggedSession } from "./sessions";
 import { ConnectPanel } from "./ConnectPanel";
+import { ChatImage } from "./ChatImage";
+import {
+  type Attachment,
+  MAX_ATTACHMENTS,
+  attachmentUrl,
+  imageUrl,
+  promptBlocks,
+  readAttachment,
+} from "./attachments";
 
 type PermOption = { optionId: string; name: string; kind: string };
 
 type Item =
   | { kind: "msg"; id: number; role: "user" | "agent" | "thought"; text: string }
   | { kind: "system"; id: number; text: string }
+  | { kind: "image"; id: number; role: "user" | "agent"; src: string }
   | {
       kind: "tool";
       id: number;
@@ -52,6 +63,7 @@ type Item =
       title: string;
       status: ToolCallStatus;
       output: string;
+      images: string[];
     }
   | { kind: "plan"; id: number; entries: PlanEntry[] }
   | {
@@ -98,6 +110,13 @@ function ToolRow({ item }: { item: Extract<Item, { kind: "tool" }> }) {
           ) : (
             <div className="text-xs text-text-tertiary px-1">no output yet</div>
           )}
+        </div>
+      )}
+      {item.images.length > 0 && (
+        <div className="tool-images flex flex-wrap gap-2 px-2 py-2">
+          {item.images.map((src, i) => (
+            <ChatImage key={i} src={src} />
+          ))}
         </div>
       )}
     </div>
@@ -220,6 +239,15 @@ export function App({ roam }: { roam: RoamClient }) {
     });
   }, []);
   const [activeRun, setActiveRun] = useState<string | null>(null);
+  // Set while a run the host told us about is or was just going: its last
+  // writes must not look like a loop in another process.
+  const sawRun = useRef(false);
+  // Our own prompt streams its answer here; a run we only follow does not, so
+  // its end means that the session has to be loaded again.
+  const ownTurn = useRef(false);
+  const reloadDue = useRef(false);
+  const [attachments, setAttachments] = useState<Attachment[]>([]);
+  const fileRef = useRef<HTMLInputElement>(null);
   const activeRunRef = useRef<string | null>(null);
   // Loop-boundary guard (L0): the open session is advancing but our
   // connection holds no activeRunId — a loop in another process (desktop,
@@ -409,16 +437,23 @@ export function App({ roam }: { roam: RoamClient }) {
     });
   }, [mutateItems]);
 
+  // Text streams into the current bubble; an image is an item of its own.
+  const content = useCallback((role: "user" | "agent", block: unknown) => {
+    const src = imageUrl(block);
+    if (src) push({ kind: "image", role, src } as Omit<Item, "id">);
+    else chunk(role, contentText(block));
+  }, [chunk, push]);
+
   const makeClient = useCallback((): Client => {
     return {
       async sessionUpdate(params: SessionNotification): Promise<void> {
         const u = params.update;
         switch (u.sessionUpdate) {
           case "user_message_chunk":
-            chunk("user", contentText(u.content));
+            content("user", u.content);
             break;
           case "agent_message_chunk":
-            chunk("agent", contentText(u.content));
+            content("agent", u.content);
             break;
           case "agent_thought_chunk":
             chunk("thought", contentText(u.content));
@@ -437,12 +472,15 @@ export function App({ roam }: { roam: RoamClient }) {
                 title: t.title ?? "tool",
                 status: ACP_TOOL_STATUS[t.status ?? "pending"] ?? "pending",
                 output: "",
+                images: [],
               },
             ]);
             break;
           }
           case "tool_call_update": {
             const t = u;
+            const blocks = (t.content ?? []).flatMap((c) => (c.type === "content" ? [c.content] : []));
+            const images = blocks.map(imageUrl).filter((src): src is string => src !== null);
             mutateItems((xs) =>
               xs.map((it) =>
                 it.kind === "tool" && it.toolCallId === t.toolCallId
@@ -451,10 +489,12 @@ export function App({ roam }: { roam: RoamClient }) {
                       title: t.title ?? it.title,
                       status: t.status ? (ACP_TOOL_STATUS[t.status] ?? it.status) : it.status,
                       output:
-                        t.content
-                          ?.map((c) => (c.type === "content" ? contentText(c.content) : ""))
+                        blocks
+                          .filter((c) => imageUrl(c) === null)
+                          .map(contentText)
                           .join("\n")
                           .trim() || it.output,
+                      images: images.length > 0 ? images : it.images,
                     }
                   : it,
               ),
@@ -477,6 +517,12 @@ export function App({ roam }: { roam: RoamClient }) {
               const run = meta.goose.activeRunId ?? null;
               activeRunRef.current = run;
               setActiveRun(run);
+              if (run) {
+                sawRun.current = true;
+              } else {
+                setCancelling(false);
+                if (sawRun.current && !ownTurn.current) reloadDue.current = true;
+              }
             }
             break;
           }
@@ -501,7 +547,7 @@ export function App({ roam }: { roam: RoamClient }) {
       ): Promise<RequestPermissionResponse> {
         const optionId = await new Promise<string | null>((resolve) => {
           streamRole.current = null;
-          setItems((xs) => [
+          mutateItems((xs) => [
             ...xs,
             {
               kind: "perm",
@@ -521,7 +567,7 @@ export function App({ roam }: { roam: RoamClient }) {
         return { outcome: { outcome: "cancelled" } };
       },
     };
-  }, [chunk, mutateItems]);
+  }, [chunk, content, mutateItems]);
 
   // The host whose session is open (or the only/last-connected one). Chat
   // actions go here; list actions fan out over all hosts.
@@ -580,8 +626,10 @@ export function App({ roam }: { roam: RoamClient }) {
   }, []);
 
   const newSession = useCallback(async (hostId?: string) => {
-    const hid = hostId ?? activeHostRef.current ?? hostsRef.current.keys().next().value ?? null;
-    const host = hid ? hostsRef.current.get(hid) : null;
+    // The active host may be a saved one that is offline now: use one that is connected.
+    const host =
+      hostsRef.current.get(hostId ?? activeHostRef.current ?? "") ??
+      hostsRef.current.values().next().value;
     if (!host) return;
     setBusy(true);
     try {
@@ -629,6 +677,7 @@ export function App({ roam }: { roam: RoamClient }) {
         const info = sessions.find((x) => x._host === hostId && x.sessionId === id);
         document.title = info?.title ? `${info.title} · goose remote` : "goose remote";
         lastSeenUpdate.current = null;
+        reloadDue.current = false;
         localStorage.setItem(SESSION_KEY, `${hostId}|${id}`);
         activeHostRef.current = hostId;
         setActiveHostId(hostId);
@@ -656,6 +705,12 @@ export function App({ roam }: { roam: RoamClient }) {
         }
         setItems(buf);
         streamRole.current = null;
+        // Loading touches updatedAt: start following from the value it left,
+        // or the next poll takes our own load for someone else's update.
+        const now = await host.agent.listSessions({}).catch(() => null);
+        if (sessionRef.current === id && activeHostRef.current === hostId) {
+          lastSeenUpdate.current = now?.sessions?.find((x) => x.sessionId === id)?.updatedAt ?? null;
+        }
         setStatus("connected");
         setStatusKind("ok");
       } catch (err) {
@@ -698,12 +753,14 @@ export function App({ roam }: { roam: RoamClient }) {
         const stamp = (mine as { updatedAt?: string } | undefined)?.updatedAt ?? null;
         const advanced =
           stamp !== null && lastSeenUpdate.current !== null && stamp !== lastSeenUpdate.current;
-        const foreign = advanced && !activeRunRef.current;
+        const foreign = advanced && !activeRunRef.current && !sawRun.current;
+        if (!activeRunRef.current) sawRun.current = false;
         setExternalActive(foreign);
-        if (advanced) {
+        if (advanced || (reloadDue.current && !activeRunRef.current)) {
           await openSession(hid, sid, true, foreign);
+        } else if (stamp) {
+          lastSeenUpdate.current = stamp;
         }
-        if (stamp) lastSeenUpdate.current = stamp;
       } catch {
         // transient; next tick
       }
@@ -739,7 +796,8 @@ export function App({ roam }: { roam: RoamClient }) {
       const name = hostName.trim() || prior?.name || `host ${eid.slice(0, 8)}`;
       const entry: HostConn = { endpointId: eid, name, agent, conn, relay: relayRegion(text) };
       hostsRef.current.set(eid, entry);
-      if (!activeHostRef.current) {
+      const active = activeHostRef.current;
+      if (!active || (!hostsRef.current.has(active) && !resumeAfterDrop.current)) {
         activeHostRef.current = eid;
         setActiveHostId(eid);
       }
@@ -851,12 +909,12 @@ export function App({ roam }: { roam: RoamClient }) {
     }
   }, [activeAgent, push]);
 
-  const steer = useCallback(async (sid: string, text: string, runId: string) => {
+  const steer = useCallback(async (sid: string, prompt: ContentBlock[], runId: string) => {
     const agent = activeAgent();
     if (!agent) return;
     await agent.extMethod("_goose/unstable/session/steer", {
       sessionId: sid,
-      prompt: [{ type: "text", text }],
+      prompt,
       expectedRunId: runId,
     });
   }, [activeAgent]);
@@ -865,8 +923,9 @@ export function App({ roam }: { roam: RoamClient }) {
     const agent = activeAgent();
     const sid = sessionRef.current;
     const el = inputRef.current;
-    const text = el?.value.trim();
-    if (!agent || !sid || !text) return;
+    const text = el?.value.trim() ?? "";
+    if (!agent || !sid || (!text && attachments.length === 0)) return;
+    const prompt = promptBlocks(text, attachments);
     // Loop-boundary guard: a foreign process is driving this session and the
     // user hasn't explicitly overridden — don't start a second loop.
     if (externalActive && !externalOverride) return;
@@ -875,8 +934,9 @@ export function App({ roam }: { roam: RoamClient }) {
 
     if (runId) {
       if (el) el.value = "";
+      setAttachments([]);
       try {
-        await steer(sid, text, runId);
+        await steer(sid, prompt, runId);
         // pickup echoes back as a user_message_chunk; no local append needed
       } catch (err) {
         push({ kind: "system", text: `steer failed: ${err}` } as Omit<Item, "id">);
@@ -886,16 +946,22 @@ export function App({ roam }: { roam: RoamClient }) {
     }
 
     if (el) el.value = "";
+    setAttachments([]);
     streamRole.current = null;
-    setItems((xs) => [...xs, { kind: "msg", id: nextId++, role: "user", text }]);
+    setItems((xs) => [
+      ...xs,
+      ...attachments.map((a): Item => ({ kind: "image", id: nextId++, role: "user", src: attachmentUrl(a) })),
+      ...(text ? [{ kind: "msg", id: nextId++, role: "user", text } as Item] : []),
+    ]);
     streamRole.current = null;
     setBusy(true);
+    ownTurn.current = true;
     setTurnStartedAt(Date.now());
     setCancelling(false);
     setStatus("thinking…");
     setStatusKind("busy");
     try {
-      const res = await agent.prompt({ sessionId: sid, prompt: [{ type: "text", text }] });
+      const res = await agent.prompt({ sessionId: sid, prompt });
       streamRole.current = null;
       if (res.stopReason && res.stopReason !== "end_turn") {
         push({ kind: "system", text: `· ${res.stopReason}` } as Omit<Item, "id">);
@@ -906,7 +972,7 @@ export function App({ roam }: { roam: RoamClient }) {
       if (bounce) {
         // A loop driven elsewhere owns this session — queue into it instead.
         try {
-          await steer(sid, text, bounce[1]);
+          await steer(sid, prompt, bounce[1]);
           push({ kind: "system", text: "queued into the running turn" } as Omit<Item, "id">);
         } catch (err2) {
           push({ kind: "system", text: `steer failed: ${err2}` } as Omit<Item, "id">);
@@ -915,6 +981,7 @@ export function App({ roam }: { roam: RoamClient }) {
         push({ kind: "system", text: `error: ${err}` } as Omit<Item, "id">);
       }
     } finally {
+      ownTurn.current = false;
       activeRunRef.current = null;
       setActiveRun(null);
       setBusy(false);
@@ -924,7 +991,19 @@ export function App({ roam }: { roam: RoamClient }) {
       setStatusKind("ok");
       inputRef.current?.focus();
     }
-  }, [busy, push, refreshSessions, steer, activeAgent, externalActive, externalOverride]);
+  }, [attachments, busy, push, refreshSessions, steer, activeAgent, externalActive, externalOverride]);
+
+  const attach = useCallback(async (files: File[]) => {
+    const images = files.filter((f) => f.type.startsWith("image/"));
+    for (const file of images) {
+      try {
+        const added = await readAttachment(file);
+        setAttachments((xs) => [...xs, added].slice(-MAX_ATTACHMENTS));
+      } catch {
+        push({ kind: "system", text: `could not read ${file.name}` } as Omit<Item, "id">);
+      }
+    }
+  }, [push]);
 
   // Stop the running turn. ACP cancel is a notification: the prompt call
   // itself returns (stopReason: cancelled), which runs send()'s cleanup.
@@ -939,6 +1018,16 @@ export function App({ roam }: { roam: RoamClient }) {
       setCancelling(false);
     }
   }, [activeAgent]);
+
+  // A run goes on while the phone is away: after coming back `busy` is false,
+  // but the host says which run is active.
+  const working = busy || activeRun !== null;
+  // With more than one host connected, a new session says where it starts.
+  const newSessionTargets = [...hostsRef.current.values()].map((h, i, all) => ({
+    endpointId: h.endpointId,
+    label: all.length > 1 ? ` on ${h.name}` : "",
+    first: i === 0,
+  }));
 
   const statusColor =
     statusKind === "ok"
@@ -1045,14 +1134,17 @@ export function App({ roam }: { roam: RoamClient }) {
           <aside
             className={`${sidebarOpen ? "flex" : "hidden"} md:flex absolute md:static inset-y-0 left-0 z-20 w-[240px] shadow-lg md:shadow-none bg-background-secondary py-3 flex-col gap-2.5 min-h-0`}
           >
-            <button
-              id="new-session"
-              disabled={busy}
-              onClick={() => { setSidebarOpen(false); void newSession(); }}
-              className="mx-3 bg-background-inverse text-text-inverse font-semibold rounded-lg px-3 py-1.5 hover:brightness-110 disabled:opacity-50"
-            >
-              + New session
-            </button>
+            {newSessionTargets.map((t) => (
+              <button
+                key={t.endpointId}
+                id={t.first ? "new-session" : undefined}
+                disabled={busy}
+                onClick={() => { setSidebarOpen(false); void newSession(t.endpointId); }}
+                className="mx-3 bg-background-inverse text-text-inverse font-semibold rounded-lg px-3 py-1.5 hover:brightness-110 disabled:opacity-50 truncate shrink-0"
+              >
+                + New session{t.label}
+              </button>
+            ))}
             <div id="session-list" className="overflow-y-auto flex flex-col">
               {groupSessions(sessions, projects).map(({ key, label, sessions: group }) => (
                 <div key={key} className="flex flex-col">
@@ -1112,7 +1204,8 @@ export function App({ roam }: { roam: RoamClient }) {
               <SessionMatrix
                 sessions={sessions}
                 onOpen={(s) => { if (s._host) void openSession(s._host, s.sessionId); }}
-                onNew={() => void newSession()}
+                newTargets={newSessionTargets}
+                onNew={(hostId) => void newSession(hostId)}
                 busy={busy}
               />
             ) : (
@@ -1260,6 +1353,15 @@ export function App({ roam }: { roam: RoamClient }) {
                         </div>
                       </div>
                     );
+                  case "image":
+                    return (
+                      <div
+                        key={it.id}
+                        className={`msg image ${it.role} flex w-full ${it.role === "user" ? "justify-end" : "justify-start"}`}
+                      >
+                        <ChatImage src={it.src} />
+                      </div>
+                    );
                   case "tool":
                     return <ToolRow key={it.id} item={it} />;
                   case "plan":
@@ -1330,12 +1432,12 @@ export function App({ roam }: { roam: RoamClient }) {
                     );
                 }
               })}
-              {busy && (
+              {working && (
                 <div className="msg system self-center flex items-center gap-2.5 text-text-secondary text-xs">
                   <span className="inline-block w-1.5 h-1.5 rounded-full bg-blue-400 animate-pulse" />
                   <span>{activeRun ? "goose is working — you can steer" : "goose is working…"}</span>
                   {turnStartedAt && <LiveElapsed startedAt={turnStartedAt} />}
-                  {turnStartedAt && (
+                  {(turnStartedAt || activeRun) && (
                     <button
                       id="stop-turn"
                       type="button"
@@ -1378,13 +1480,52 @@ export function App({ roam }: { roam: RoamClient }) {
                   </button>
                 </div>
               )}
-              <div className="max-w-3xl mx-auto w-full flex gap-2.5 items-end rounded-xl bg-background-secondary focus-within:ring-2 focus-within:ring-border-info px-1.5 py-1 transition-shadow">
+              {attachments.length > 0 && (
+                <div id="attachments" className="max-w-3xl mx-auto w-full mb-1.5 flex gap-2">
+                  {attachments.map((a) => (
+                    <div key={a.id} className="relative">
+                      <img src={attachmentUrl(a)} alt={a.name} className="h-20 rounded-lg" />
+                      <button
+                        type="button"
+                        aria-label={`remove ${a.name}`}
+                        className="absolute top-1 right-1 rounded-full bg-black/70 text-white p-1"
+                        onClick={() => setAttachments((xs) => xs.filter((x) => x.id !== a.id))}
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+              <input
+                ref={fileRef}
+                id="image-input"
+                type="file"
+                accept="image/*"
+                multiple
+                className="hidden"
+                onChange={(e) => {
+                  void attach([...(e.target.files ?? [])]);
+                  e.target.value = ""; // so that the same photo can be picked again
+                }}
+              />
+              <div className="max-w-3xl mx-auto w-full flex gap-1 items-end rounded-xl bg-background-secondary focus-within:ring-2 focus-within:ring-border-info px-1.5 py-1 transition-shadow">
+              <button
+                id="attach-btn"
+                type="button"
+                aria-label="attach an image"
+                disabled={(busy && !activeRun) || (externalActive && !externalOverride)}
+                className="shrink-0 p-2 mb-0.5 text-text-secondary hover:text-text-primary disabled:opacity-50"
+                onClick={() => fileRef.current?.click()}
+              >
+                <ImagePlus className="w-5 h-5" />
+              </button>
               <textarea
                 ref={inputRef}
                 id="prompt-input"
                 rows={1}
                 disabled={(busy && !activeRun) || (externalActive && !externalOverride)}
-                className="flex-1 outline-none border-none focus:ring-0 bg-transparent px-3 pt-2.5 pb-2 text-sm resize-none max-h-52 text-text-primary placeholder:text-text-secondary"
+                className="flex-1 outline-none border-none focus:ring-0 bg-transparent px-1.5 min-w-0 pt-2.5 pb-2 text-sm resize-none max-h-52 text-text-primary placeholder:text-text-secondary"
                 placeholder={
                   externalActive && !externalOverride
                     ? "Running in another goose — watching…"
@@ -1396,6 +1537,13 @@ export function App({ roam }: { roam: RoamClient }) {
                   if (e.key === "Enter" && !e.shiftKey) {
                     e.preventDefault();
                     void send();
+                  }
+                }}
+                onPaste={(e) => {
+                  const files = [...e.clipboardData.files];
+                  if (files.some((f) => f.type.startsWith("image/"))) {
+                    e.preventDefault();
+                    void attach(files);
                   }
                 }}
               />

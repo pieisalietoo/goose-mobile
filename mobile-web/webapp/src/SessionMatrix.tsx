@@ -53,12 +53,15 @@ export function SessionMatrix({
 
   onOpen,
   onNew,
+  newTargets,
   busy,
 }: {
   sessions: MatrixSession[];
 
   onOpen: (s: MatrixSession) => void;
-  onNew: () => void;
+  onNew: (hostId: string) => void;
+  /** The connected hosts; the label is empty when there is only one. */
+  newTargets: { endpointId: string; label: string; first: boolean }[];
   busy: boolean;
 }) {
   const [daysOffset, setDaysOffset] = useState(0);
@@ -211,15 +214,18 @@ export function SessionMatrix({
           </button>
         </div>
       )}
-      <div className="shrink-0 pb-4 pt-1 grid place-items-center">
+      <div className="shrink-0 pb-4 pt-1 grid place-items-center gap-2">
+        {newTargets.map((t) => (
         <button
-          id="matrix-new-session"
+          key={t.endpointId}
+          id={t.first ? "matrix-new-session" : undefined}
           disabled={busy}
-          onClick={onNew}
+          onClick={() => onNew(t.endpointId)}
           className="inline-flex items-center gap-1.5 bg-background-inverse text-text-inverse text-sm font-medium rounded-lg px-4 py-2 hover:brightness-110 disabled:opacity-50"
         >
-          <Plus className="w-4 h-4" /> new session
+          <Plus className="w-4 h-4" /> new session{t.label}
         </button>
+        ))}
       </div>
     </div>
   );
